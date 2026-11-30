@@ -17,7 +17,7 @@ use JSON::PP qw(encode_json decode_json);
 use Time::HiRes qw(time sleep);
 use AmRadio::Colors qw(:all);
 
-our @EXPORT_OK = qw( ipc_get_property poll_track_loop );
+our @EXPORT_OK = qw( ipc_get_property ipc_send_command ipc_get_track_title poll_track_loop );
 
 # ------------------------------------------------------------------------------
 # ipc_get_property - send a JSON 'get_property' command and return the value.
@@ -77,7 +77,90 @@ sub ipc_get_property {
 }
 
 # ------------------------------------------------------------------------------
-# poll_track_loop - background ICY-title watcher for non-TUI playback.
+# ipc_send_command - send an arbitrary JSON IPC command to mpv.
+# Returns 1 on success, 0 otherwise.
+# ------------------------------------------------------------------------------
+sub ipc_send_command {
+    my ($socket_path, $cmd_aref, $id, $timeout) = @_;
+    $timeout //= 0.5;
+    $id      //= 1;
+
+    my $sock = IO::Socket::UNIX->new(
+        Type    => SOCK_STREAM,
+        Peer    => $socket_path,
+        Timeout => 1,
+    );
+    return 0 unless $sock;
+
+    my $request = encode_json({
+        command    => $cmd_aref,
+        request_id => $id,
+    });
+    syswrite($sock, "$request\n");
+
+    my $sel      = IO::Select->new($sock);
+    my $buf      = '';
+    my $deadline = time() + $timeout;
+    my $ok       = 0;
+
+    while (time() < $deadline) {
+        my $remaining = $deadline - time();
+        $remaining = 0.05 if $remaining < 0.05;
+        my @ready = $sel->can_read($remaining);
+        last unless @ready;
+
+        my $chunk;
+        my $r = sysread($sock, $chunk, 8192);
+        last if !defined $r || $r == 0;
+        $buf .= $chunk;
+
+        while ($buf =~ s/^([^\n]*)\n//) {
+            my $line = $1;
+            next unless length $line;
+            my $msg = eval { decode_json($line) };
+            next if $@ || ref($msg) ne 'HASH';
+            if (defined $msg->{request_id} && $msg->{request_id} == $id) {
+                $ok = (defined $msg->{error} && $msg->{error} eq 'success') ? 1 : 0;
+                close $sock;
+                return $ok;
+            }
+        }
+    }
+
+    close $sock;
+    return $ok;
+}
+
+# ------------------------------------------------------------------------------
+# ipc_get_track_title - return the current track title from mpv IPC.
+# Tries ICY stream title first, then file metadata (artist - title / title),
+# and finally mpv's media-title fallback (for SFTP/local audio files).
+# ------------------------------------------------------------------------------
+sub ipc_get_track_title {
+    my ($socket_path, $req_id_ref, $timeout) = @_;
+    $timeout //= 0.3;
+
+    my $next_id = sub {
+        return ref($req_id_ref) eq 'SCALAR' ? ++$$req_id_ref : 1;
+    };
+
+    my $icy = ipc_get_property($socket_path, 'metadata/icy-title', $next_id->(), $timeout);
+    return $icy if defined $icy && $icy =~ /\S/;
+
+    my $title  = ipc_get_property($socket_path, 'metadata/title',  $next_id->(), $timeout);
+    my $artist = ipc_get_property($socket_path, 'metadata/artist', $next_id->(), $timeout);
+    if (defined $title && $title =~ /\S/) {
+        return (defined $artist && $artist =~ /\S/) ? "$artist - $title" : $title;
+    }
+
+    my $media = ipc_get_property($socket_path, 'media-title', $next_id->(), $timeout);
+    return $media if defined $media && $media =~ /\S/;
+
+    return undef;
+}
+
+# ------------------------------------------------------------------------------
+# poll_track_loop - background track watcher for non-TUI playback.
 # Waits for mpv's socket, then polls every 5 s and prints "Now Playing" on
 # track change.
 # ------------------------------------------------------------------------------
@@ -97,8 +180,7 @@ sub poll_track_loop {
     my $has    = sub { defined $_[0] && $_[0] =~ /\S/ };
 
     while (1) {
-        $req_id++;
-        my $title = ipc_get_property($socket_path, 'metadata/icy-title', $req_id);
+        my $title = ipc_get_track_title($socket_path, \$req_id, 0.5);
 
         if (defined $title && length $title) {
             if (!defined $last_title || $title ne $last_title) {

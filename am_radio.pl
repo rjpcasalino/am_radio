@@ -21,15 +21,17 @@ use strict;
 use warnings;
 use utf8;
 use File::Basename qw(basename);
+use FindBin        qw($Bin);
 use Getopt::Long   qw(:config no_ignore_case bundling);
 use POSIX          ();
 
-use lib 'lib';
-use AmRadio::Colors    qw(:all);
-use AmRadio::Config    qw(load_stations list_stations load_afn_stations @STATIONS);
-use AmRadio::Discovery qw(discover_stations dump_info tool_on_path);
-use AmRadio::IPC       qw(poll_track_loop);
-use AmRadio::TUI       qw(radio_tui);
+use lib "$Bin/lib";
+use AmRadio::Colors     qw(:all);
+use AmRadio::Config     qw(load_stations list_stations load_afn_stations @STATIONS);
+use AmRadio::Bufflehead qw(load_bufflehead_stations search_bufflehead_tracks is_playlist_url);
+use AmRadio::Discovery  qw(discover_stations dump_info tool_on_path);
+use AmRadio::IPC        qw(poll_track_loop);
+use AmRadio::TUI        qw(radio_tui);
 
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
@@ -63,7 +65,10 @@ ${BOLD}Long options (use with -t):${RESET}
              dimensions (67x22) on launch and restore on exit.
 
 ${BOLD}Special station presets:${RESET}
-  --afn      Load American Forces Network (AFN) stations
+  --afn                  Load American Forces Network (AFN) stations
+  --bufflehead           Stream music from bufflehead's mounted drives (via SFTP)
+  --bufflehead-host HOST Override bufflehead hostname (default: bufflehead.home.arpa)
+  --bufflehead-refresh   Rescan bufflehead drives and rebuild cached playlists
 
 ${BOLD}Discovery examples:${RESET}
   $name -f                     # Interactive menu
@@ -74,6 +79,12 @@ ${BOLD}AFN examples:${RESET}
   $name --afn -l               # List all AFN stations
   $name --afn -t               # Launch TUI with AFN stations
   $name --afn -s 1             # Play first AFN station
+
+${BOLD}Bufflehead examples:${RESET}
+  $name --bufflehead -l        # List all Bufflehead drive stations
+  $name --bufflehead -t        # Launch TUI with Bufflehead drives
+  $name --bufflehead -s 1      # Shuffle-play all Bufflehead music
+  $name --bufflehead -o -t     # TUI with Lo-Fi AM filter on Bufflehead music
 
 ${BOLD}Tuner mode keys:${RESET}
   ${CYAN}<- ->${RESET}        Tune to previous / next station
@@ -93,19 +104,23 @@ END
 
 my ($opt_station, $opt_find, $opt_list, $opt_old_radio,
     $opt_info, $opt_tui, $opt_verbose, $opt_help,
-    $opt_resize, $opt_afn);
+    $opt_resize, $opt_afn,
+    $opt_bufflehead, $opt_bufflehead_host, $opt_bufflehead_refresh);
 
 GetOptions(
-    's=i'    => \$opt_station,
-    'f:s'    => \$opt_find,
-    'l'      => \$opt_list,
-    'o'      => \$opt_old_radio,
-    'i'      => \$opt_info,
-    't'      => \$opt_tui,
-    'v'      => \$opt_verbose,
-    'h'      => \$opt_help,
-    'resize' => \$opt_resize,
-    'afn'    => \$opt_afn,
+    's=i'                => \$opt_station,
+    'f:s'                => \$opt_find,
+    'l'                  => \$opt_list,
+    'o'                  => \$opt_old_radio,
+    'i'                  => \$opt_info,
+    't'                  => \$opt_tui,
+    'v'                  => \$opt_verbose,
+    'h'                  => \$opt_help,
+    'resize'             => \$opt_resize,
+    'afn'                => \$opt_afn,
+    'bufflehead'         => \$opt_bufflehead,
+    'bufflehead-host=s'  => \$opt_bufflehead_host,
+    'bufflehead-refresh' => \$opt_bufflehead_refresh,
 ) or do {
     print STDERR "${YELLOW}Invalid option. Try -h for help.${RESET}\n";
     exit 1;
@@ -117,7 +132,12 @@ show_help() if $opt_help;
 # Station loading
 # ==============================================================================
 
-if ($opt_afn) {
+if ($opt_bufflehead || $opt_bufflehead_refresh || defined $opt_bufflehead_host) {
+    load_bufflehead_stations(
+        (defined $opt_bufflehead_host ? (host => $opt_bufflehead_host) : ()),
+        refresh => $opt_bufflehead_refresh ? 1 : 0,
+    );
+} elsif ($opt_afn) {
     load_afn_stations();
 } else {
     load_stations();
@@ -136,9 +156,35 @@ if ($opt_list) {
 }
 
 if (defined $opt_find) {
-    # -f with no value gives '' (empty string); treat same as undef (interactive)
-    discover_stations(length($opt_find) ? $opt_find : undef);
-    exit 0;
+    if ($AmRadio::Bufflehead::ACTIVE) {
+        my $q = $opt_find;
+        unless (length $q) {
+            print "Search Bufflehead tracks: ";
+            $q = <STDIN>;
+            chomp $q if defined $q;
+        }
+        exit 0 unless defined $q && length $q;
+        my $results = search_bufflehead_tracks($q, limit => 30);
+        unless (@$results) {
+            print "${YELLOW}No Bufflehead tracks matching '$q'.${RESET}\n";
+            exit 0;
+        }
+        print "${BOLD}Bufflehead matches for '$q':${RESET}\n";
+        for my $i (0 .. $#$results) {
+            printf "  %s%d)%s %s\n", $CYAN, $i + 1, $RESET, $results->[$i]{name};
+        }
+        print "\nEnter track number to play (or Enter to cancel): ";
+        my $pick = <STDIN>;
+        chomp $pick if defined $pick;
+        exit 0 unless defined $pick && $pick =~ /^\d+$/ && $pick >= 1 && $pick <= @$results;
+        my $chosen = $results->[$pick - 1];
+        @STATIONS = ($chosen->{name} . '::' . $chosen->{url});
+        $opt_station = 1;
+    } else {
+        # -f with no value gives '' (empty string); treat same as undef (interactive)
+        discover_stations(length($opt_find) ? $opt_find : undef);
+        exit 0;
+    }
 }
 
 # ==============================================================================
@@ -222,6 +268,10 @@ my @MPV_ARGS = (
 if ($opt_old_radio) {
     print "${YELLOW}[!] Lo-Fi AM Radio filter activated.${RESET}\n";
     push @MPV_ARGS, '--af=lavfi=[highpass=f=300,lowpass=f=4500,acompressor]';
+}
+
+if (is_playlist_url($STATION_URL)) {
+    push @MPV_ARGS, '--load-unsafe-playlists', '--shuffle', '--loop-playlist=inf';
 }
 
 dump_info($STATION_URL) if $opt_info;

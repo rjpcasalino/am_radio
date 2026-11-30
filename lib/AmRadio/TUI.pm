@@ -40,9 +40,10 @@ use Socket qw(SOCK_STREAM);
 use Time::HiRes qw(time sleep);
 use JSON::PP     qw(decode_json);
 use AmRadio::Colors     qw(:all);
-use AmRadio::IPC        qw(ipc_get_property);
+use AmRadio::IPC        qw(ipc_get_property ipc_send_command ipc_get_track_title);
 use AmRadio::Discovery  qw(run_capture uri_escape tool_on_path);
 use AmRadio::Config     qw(save_station $CONFIG_FILE @STATIONS);
+use AmRadio::Bufflehead qw(is_playlist_url search_bufflehead_tracks);
 
 our @EXPORT_OK = qw( radio_tui );
 
@@ -255,6 +256,9 @@ sub tui_start_mpv {
             "--input-ipc-server=$st->{sock}",
         );
         push @args, '--af=lavfi=[highpass=f=300,lowpass=f=4500,acompressor]' if $st->{filter};
+        if (is_playlist_url($url)) {
+            push @args, '--load-unsafe-playlists', '--shuffle', '--loop-playlist=inf';
+        }
         push @args, $url;
         exec(@args) or POSIX::_exit(127);
     }
@@ -290,7 +294,7 @@ sub tui_stop_mpv {
 sub tui_query_track {
     my ($st) = @_;
     return undef unless -S $st->{sock};
-    return ipc_get_property($st->{sock}, 'metadata/icy-title', $st->{req_id}++, 0.3);
+    return ipc_get_track_title($st->{sock}, \$st->{req_id}, 0.3);
 }
 
 # ==============================================================================
@@ -587,9 +591,11 @@ sub tui_msg_row {
 }
 
 sub tui_help_row {
-    my $body = '  ◀ ▶ tune   1-9 preset   o lo-fi   i info   r retune   f find   q quit  ';
+    my $body = $AmRadio::Bufflehead::ACTIVE
+        ? '  ◀ ▶ drv  n/p trk  o lo-fi  i info  r retune  f find  q quit  '
+        : '  ◀ ▶ tune   1-9 preset   o lo-fi   i info   r retune   f find   q quit  ';
     $body = _pad_to($body, TUI_INNER);
-    (my $c = $body) =~ s/(◀ ▶|1-9|o|i|r|f|q)/${CYAN}$1$RESET/g;
+    (my $c = $body) =~ s/(◀ ▶|n\/p|1-9|\bo\b|\bi\b|\br\b|\bf\b|\bq\b)/${CYAN}$1$RESET/g;
     return $c;
 }
 
@@ -597,9 +603,10 @@ sub tui_blank_row { return ' ' x TUI_INNER }
 
 sub tui_search_help_row {
     my ($mode) = @_;
+    my $action = $AmRadio::Bufflehead::ACTIVE ? '1-9 play' : '1-9 tune & save';
     my $body = $mode == 1
-        ? '  Enter=search    1-9 tune & save    Esc=cancel'
-        : '  1-9 tune & save    Esc=cancel';
+        ? "  Enter=search    $action    Esc=cancel"
+        : "  $action    Esc=cancel";
     $body = _pad_to($body, TUI_INNER);
     (my $c = $body) =~ s/(Enter|1-9|Esc)/${CYAN}$1$RESET/g;
     return $c;
@@ -729,6 +736,16 @@ sub tui_do_search {
     my $query = $st->{search_query} // '';
     return unless length $query;
 
+    if ($AmRadio::Bufflehead::ACTIVE) {
+        $st->{search_results} = search_bufflehead_tracks($query, limit => 50);
+        my $n = scalar @{ $st->{search_results} };
+        $st->{msg}         = $n ? "Found $n track(s)" : 'No tracks found';
+        $st->{msg_until}   = time() + 2;
+        $st->{search_mode} = 2;
+        $st->{search_page} = 0;
+        return;
+    }
+
     $st->{msg}       = 'Searching…';
     $st->{msg_until} = time() + 30;
     tui_draw($st);
@@ -770,6 +787,22 @@ sub tui_search_select {
 
     $name =~ s/[\r\n]+/ /g;
     $url  =~ s/[\r\n]+//g;
+
+    if ($AmRadio::Bufflehead::ACTIVE) {
+        if ($st->{mpv_pid} && -S $st->{sock}) {
+            ipc_send_command($st->{sock}, ['loadfile', $url, 'insert-next'], $st->{req_id}++, 1.0);
+            ipc_send_command($st->{sock}, ['playlist-next', 'force'], $st->{req_id}++, 1.0);
+            $st->{track}     = $name;
+            $st->{last_poll} = 0;
+        } else {
+            tui_start_mpv($st);
+        }
+        _set_msg($st, 'Playing ' . _truncate_to($name, 34), 2);
+        $st->{search_mode}    = 0;
+        $st->{search_query}   = '';
+        $st->{search_results} = [];
+        return;
+    }
 
     save_station($name, $url);
     $st->{stations} = \@STATIONS;
@@ -918,8 +951,30 @@ sub radio_tui {
                 }
             } else {
                 if    ($key eq 'q' || $key eq 'Q' || $key eq 'esc')    { last }
-                elsif ($key eq 'right' || $key =~ /^[nN]$/)            { tui_change(\%st, +1) }
-                elsif ($key eq 'left'  || $key =~ /^[pP]$/)            { tui_change(\%st, -1) }
+                elsif ($key eq 'right')                                 { tui_change(\%st, +1) }
+                elsif ($key eq 'left')                                  { tui_change(\%st, -1) }
+                elsif ($key =~ /^[nN]$/) {
+                    my (undef, $cur_url) = split /::/, $st{stations}[$st{current}], 2;
+                    if (is_playlist_url($cur_url) && $st{mpv_pid} && -S $st{sock}) {
+                        ipc_send_command($st{sock}, ['playlist-next', 'force'], $st{req_id}++, 0.5);
+                        $st{track}     = '';
+                        $st{last_poll} = 0;
+                        _set_msg(\%st, 'Next track', 1.2);
+                    } else {
+                        tui_change(\%st, +1);
+                    }
+                }
+                elsif ($key =~ /^[pP]$/) {
+                    my (undef, $cur_url) = split /::/, $st{stations}[$st{current}], 2;
+                    if (is_playlist_url($cur_url) && $st{mpv_pid} && -S $st{sock}) {
+                        ipc_send_command($st{sock}, ['playlist-prev', 'force'], $st{req_id}++, 0.5);
+                        $st{track}     = '';
+                        $st{last_poll} = 0;
+                        _set_msg(\%st, 'Previous track', 1.2);
+                    } else {
+                        tui_change(\%st, -1);
+                    }
+                }
                 elsif ($key =~ /^[1-9]$/)                               { tui_jump(\%st, $key - 1) }
                 elsif ($key =~ /^[oO]$/)                                { tui_toggle_filter(\%st) }
                 elsif ($key =~ /^[rR]$/)                                { tui_retune(\%st) }
